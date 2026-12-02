@@ -1,0 +1,330 @@
+"""
+Pipeline VisionTrack ML (Optimisé 1 passe inférence + ByteTrack calibré ballon) :
+- Inférence unique YOLOv11m + ByteTrack personnalisé à 1280px (2x plus rapide)
+- Seuil ballon abaissé à conf=0.05 via bytetrack_football.yaml + interpolation continue
+- TeamAssigner K-Means 2 étapes agnostique des couleurs + affichage haute lisibilité (Blanc vs Vert fluo)
+- Détection robuste de l'arbitre (classe YOLO 'referee') + chronométrage des passes.
+"""
+
+import time
+from pathlib import Path
+import cv2
+import numpy as np
+import pandas as pd
+from sklearn.cluster import KMeans
+from ultralytics import YOLO
+
+
+class TeamAssigner:
+    def __init__(self):
+        self.team_colors: dict[int, np.ndarray] = {}
+        self.display_colors: dict[int, tuple[int, int, int]] = {}
+        self.player_team_dict: dict[int, int] = {}
+        self.kmeans: KMeans | None = None
+
+    def _clustering_model(self, image: np.ndarray) -> KMeans:
+        image_2d = image.reshape(-1, 3)
+        return KMeans(n_clusters=2, init="k-means++", n_init=5, random_state=42).fit(image_2d)
+
+    def get_player_color(self, frame: np.ndarray, bbox: list[float]) -> np.ndarray | None:
+        x1, y1, x2, y2 = map(int, bbox)
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(frame.shape[1], x2), min(frame.shape[0], y2)
+
+        image = frame[y1:y2, x1:x2]
+        if image.size == 0 or image.shape[0] < 6 or image.shape[1] < 4:
+            return None
+
+        top_half = image[: int(image.shape[0] // 2), :]
+        if top_half.size == 0 or top_half.shape[0] < 2 or top_half.shape[1] < 2:
+            return None
+
+        kmeans = self._clustering_model(top_half)
+        labels = kmeans.labels_
+        clustered_image = labels.reshape(top_half.shape[0], top_half.shape[1])
+
+        corner_cluster = [
+            clustered_image[0, 0],
+            clustered_image[0, -1],
+            clustered_image[-1, 0],
+            clustered_image[-1, -1],
+        ]
+        non_player_cluster = max(set(corner_cluster), key=corner_cluster.count)
+        player_cluster = 1 - non_player_cluster
+
+        return kmeans.cluster_centers_[player_cluster]
+
+    def assign_team_colors(self, frame: np.ndarray, player_detections: dict[int, dict]) -> bool:
+        player_colors = []
+        for _, player_detection in player_detections.items():
+            color = self.get_player_color(frame, player_detection["bbox"])
+            if color is not None:
+                player_colors.append(color)
+
+        if len(player_colors) < 6:
+            return False
+
+        kmeans = KMeans(n_clusters=2, init="k-means++", n_init=10, random_state=42).fit(player_colors)
+        self.kmeans = kmeans
+        c0, c1 = kmeans.cluster_centers_[0], kmeans.cluster_centers_[1]
+        self.team_colors[1] = c0
+        self.team_colors[2] = c1
+
+        if np.mean(c0) > np.mean(c1):
+            self.display_colors[1] = (245, 245, 245)  # Équipe claire -> Blanc
+            self.display_colors[2] = (50, 225, 90)    # Équipe sombre -> Vert fluo
+        else:
+            self.display_colors[1] = (50, 225, 90)
+            self.display_colors[2] = (245, 245, 245)
+        return True
+
+    def get_player_team(self, frame: np.ndarray, bbox: list[float], player_id: int) -> int:
+        if player_id in self.player_team_dict:
+            return self.player_team_dict[player_id]
+
+        if self.kmeans is None:
+            return 1
+
+        player_color = self.get_player_color(frame, bbox)
+        if player_color is None:
+            return 1
+
+        team_id = int(self.kmeans.predict(player_color.reshape(1, -1))[0]) + 1
+        self.player_team_dict[player_id] = team_id
+        return team_id
+
+
+class BroadcastTracker:
+    def __init__(self, weights_path: Path):
+        self.model = YOLO(str(weights_path))
+        self.team_assigner = TeamAssigner()
+        self.tracker_cfg = Path(__file__).resolve().parent / "bytetrack_football.yaml"
+        if not self.tracker_cfg.exists():
+            raise FileNotFoundError(f"Fichier ByteTrack introuvable : {self.tracker_cfg}")
+
+    @staticmethod
+    def _get_center_of_bbox(bbox: list[float]) -> tuple[int, int]:
+        return int((bbox[0] + bbox[2]) / 2), int((bbox[1] + bbox[3]) / 2)
+
+    @staticmethod
+    def _get_bbox_width(bbox: list[float]) -> int:
+        return int(bbox[2] - bbox[0])
+
+    @staticmethod
+    def _format_duration(seconds: float) -> str:
+        mins, secs = divmod(seconds, 60)
+        return f"{int(mins)}m {secs:05.2f}s" if mins >= 1 else f"{secs:.2f}s"
+
+    def interpolate_ball_positions(self, ball_tracks: list[dict]) -> list[dict]:
+        """Interpolation linéaire continue + bfill/ffill sur la trajectoire du ballon."""
+        ball_positions = [x.get(1, {}).get("bbox", [np.nan, np.nan, np.nan, np.nan]) for x in ball_tracks]
+        df_ball_positions = pd.DataFrame(ball_positions, columns=["x1", "y1", "x2", "y2"])
+
+        if df_ball_positions.isna().all().all():
+            return ball_tracks
+
+        df_ball_positions = df_ball_positions.interpolate()
+        df_ball_positions = df_ball_positions.bfill().ffill()
+
+        return [{1: {"bbox": x}} for x in df_ball_positions.to_numpy().tolist()]
+
+    def draw_ellipse(
+        self,
+        frame: np.ndarray,
+        bbox: list[float],
+        color: tuple[int, int, int],
+        track_id: int | None = None,
+    ) -> np.ndarray:
+        y2 = int(bbox[3])
+        x_center, _ = self._get_center_of_bbox(bbox)
+        width = max(self._get_bbox_width(bbox), 18)
+
+        cv2.ellipse(
+            frame,
+            center=(x_center, y2),
+            axes=(int(width), int(0.35 * width)),
+            angle=0.0,
+            startAngle=-45,
+            endAngle=235,
+            color=color,
+            thickness=2,
+            lineType=cv2.LINE_AA,
+        )
+
+        if track_id is not None:
+            rect_w, rect_h = 36, 18
+            x1_rect = x_center - rect_w // 2
+            x2_rect = x_center + rect_w // 2
+            y1_rect = (y2 - rect_h // 2) + 14
+            y2_rect = (y2 + rect_h // 2) + 14
+
+            cv2.rectangle(frame, (x1_rect, y1_rect), (x2_rect, y2_rect), color, cv2.FILLED)
+            text_offset = 10 if track_id < 10 else (6 if track_id < 100 else 2)
+            cv2.putText(
+                frame,
+                f"{track_id}",
+                (int(x1_rect + text_offset), int(y1_rect + 13)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                (0, 0, 0),
+                2,
+            )
+
+        return frame
+
+    def draw_triangle(self, frame: np.ndarray, bbox: list[float], color: tuple[int, int, int]) -> np.ndarray:
+        y = int(bbox[1])
+        x, _ = self._get_center_of_bbox(bbox)
+
+        triangle_points = np.array(
+            [
+                [x, y - 4],
+                [x - 9, y - 22],
+                [x + 9, y - 22],
+            ]
+        )
+        cv2.drawContours(frame, [triangle_points], 0, color, cv2.FILLED)
+        cv2.drawContours(frame, [triangle_points], 0, (0, 0, 0), 2)
+        return frame
+
+    def process_video(self, video_path: Path, output_path: Path) -> None:
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            raise RuntimeError(f"Impossible d'ouvrir : {video_path}")
+
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+        tracks = {"players": [], "referees": [], "ball": []}
+        teams_calibrated = False
+        ball_detected_frames = 0
+        max_play_y = height * 0.78  # Exclut les abris/bancs de touche tout en bas
+
+        print(f"Classes modèle : {self.model.names}")
+        print(f"Tracker config : {self.tracker_cfg.name}")
+        print("Passe 1/2 : Détection & Tracking ByteTrack (1 passe unique)...")
+        t_start_pass1 = time.perf_counter()
+
+        frame_num = 0
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            results = self.model.track(
+                frame,
+                imgsz=1280,
+                conf=0.05,
+                iou=0.5,
+                max_det=80,
+                tracker=str(self.tracker_cfg),
+                persist=True,
+                device=0,
+                verbose=False,
+            )[0]
+
+            tracks["players"].append({})
+            tracks["referees"].append({})
+            tracks["ball"].append({})
+
+            best_ball_bbox = None
+            best_ball_conf = -1.0
+
+            if results.boxes is not None:
+                for box in results.boxes:
+                    cls_name = self.model.names[int(box.cls[0])]
+                    conf = float(box.conf[0])
+                    bbox = box.xyxy[0].tolist()
+                    track_id = int(box.id[0]) if box.id is not None else -1
+
+                    if cls_name == "ball":
+                        if (
+                            conf >= 0.05
+                            and bbox[1] < max_play_y
+                            and (bbox[2] - bbox[0]) <= 45
+                            and (bbox[3] - bbox[1]) <= 45
+                        ):
+                            if conf > best_ball_conf:
+                                best_ball_conf = conf
+                                best_ball_bbox = bbox
+                    elif cls_name == "referee" and conf >= 0.35 and track_id != -1:
+                        tracks["referees"][frame_num][track_id] = {"bbox": bbox}
+                    elif cls_name in ("player", "goalkeeper") and conf >= 0.40 and track_id != -1:
+                        tracks["players"][frame_num][track_id] = {"bbox": bbox}
+
+            if best_ball_bbox is not None:
+                tracks["ball"][frame_num][1] = {"bbox": best_ball_bbox}
+                ball_detected_frames += 1
+
+            if not teams_calibrated and len(tracks["players"][frame_num]) >= 8:
+                teams_calibrated = self.team_assigner.assign_team_colors(frame, tracks["players"][frame_num])
+
+            if teams_calibrated:
+                for player_id, p_info in tracks["players"][frame_num].items():
+                    team_id = self.team_assigner.get_player_team(frame, p_info["bbox"], player_id)
+                    p_info["team"] = team_id
+                    p_info["team_color"] = self.team_assigner.display_colors[team_id]
+
+            frame_num += 1
+            if frame_num % 100 == 0 or frame_num == total_frames:
+                print(f"-> Tracking : {frame_num}/{total_frames} frames")
+
+        cap.release()
+        pass1_duration = time.perf_counter() - t_start_pass1
+        print(f"-> Ballon détecté directement (conf >= 0.05) sur {ball_detected_frames}/{total_frames} frames.")
+
+        print("Passe 2/2 : Interpolation continue du ballon & rendu broadcast...")
+        t_start_pass2 = time.perf_counter()
+        tracks["ball"] = self.interpolate_ball_positions(tracks["ball"])
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        writer = cv2.VideoWriter(
+            str(output_path),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps,
+            (width, height),
+        )
+
+        cap = cv2.VideoCapture(str(video_path))
+        for f_idx in range(len(tracks["players"])):
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            for track_id, player in tracks["players"][f_idx].items():
+                color = player.get("team_color", (245, 245, 245))
+                frame = self.draw_ellipse(frame, player["bbox"], color, track_id)
+
+            for _, referee in tracks["referees"][f_idx].items():
+                frame = self.draw_ellipse(frame, referee["bbox"], (0, 255, 255))
+
+            for _, ball in tracks["ball"][f_idx].items():
+                frame = self.draw_triangle(frame, ball["bbox"], (0, 255, 0))
+
+            writer.write(frame)
+            if (f_idx + 1) % 200 == 0 or (f_idx + 1) == len(tracks["players"]):
+                print(f"-> Rendu : {f_idx + 1}/{len(tracks['players'])} frames")
+
+        cap.release()
+        writer.release()
+        pass2_duration = time.perf_counter() - t_start_pass2
+        total_duration = pass1_duration + pass2_duration
+
+        print(f"\nVidéo broadcast générée : {output_path}")
+        print("-" * 52)
+        print(f"Temps Passe 1 (Détection & Tracking) : {self._format_duration(pass1_duration)} ({frame_num / pass1_duration:.1f} FPS)")
+        print(f"Temps Passe 2 (Interpolation & Rendu): {self._format_duration(pass2_duration)} ({frame_num / pass2_duration:.1f} FPS)")
+        print(f"Temps total pipeline                 : {self._format_duration(total_duration)} ({frame_num / total_duration:.1f} FPS)")
+        print("-" * 52)
+
+
+if __name__ == "__main__":
+    base_dir = Path(__file__).resolve().parents[1]
+    weights = base_dir / "weights" / "football_detector_best.pt"
+    sample_video = base_dir / "datasets" / "sample_veo.mp4"
+    out_video = base_dir / "outputs" / "tracked_sample.mp4"
+
+    tracker = BroadcastTracker(weights_path=weights)
+    tracker.process_video(video_path=sample_video, output_path=out_video)
