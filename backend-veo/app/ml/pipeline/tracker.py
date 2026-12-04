@@ -222,6 +222,7 @@ class BroadcastTracker:
                 tracker=str(self.tracker_cfg),
                 persist=True,
                 device=0,
+                quantize="fp16",
                 verbose=False,
             )[0]
 
