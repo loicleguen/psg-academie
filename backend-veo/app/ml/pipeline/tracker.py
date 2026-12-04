@@ -116,17 +116,69 @@ class BroadcastTracker:
         return f"{int(mins)}m {secs:05.2f}s" if mins >= 1 else f"{secs:.2f}s"
 
     def interpolate_ball_positions(self, ball_tracks: list[dict]) -> list[dict]:
-        """Interpolation linéaire continue + bfill/ffill sur la trajectoire du ballon."""
+        """Interpolation parabolique (ordre 2) sur les trous courts/moyens + linéaire sur les longs."""
         ball_positions = [x.get(1, {}).get("bbox", [np.nan, np.nan, np.nan, np.nan]) for x in ball_tracks]
-        df_ball_positions = pd.DataFrame(ball_positions, columns=["x1", "y1", "x2", "y2"])
+        df = pd.DataFrame(ball_positions, columns=["x1", "y1", "x2", "y2"])
 
-        if df_ball_positions.isna().all().all():
+        if df.isna().all().all():
             return ball_tracks
 
-        df_ball_positions = df_ball_positions.interpolate()
-        df_ball_positions = df_ball_positions.bfill().ffill()
+        # Interpolation quadratique pour épouser la gravité (trajectoire en cloche)
+        # limit=25 évite les oscillations sur de très longues absences (> 0.8s)
+        try:
+            df = df.interpolate(method="quadratic", limit=25, limit_area="inside")
+        except ValueError:
+            pass
 
-        return [{1: {"bbox": x}} for x in df_ball_positions.to_numpy().tolist()]
+        # Complète les trous restants en linéaire puis bfill/ffill aux extrémités
+        df = df.interpolate(method="linear").bfill().ffill()
+
+        return [{1: {"bbox": x}} for x in df.to_numpy().tolist()]
+
+    def smooth_entity_tracks(self, entity_tracks: list[dict], window: int = 11) -> list[dict]:
+        """
+        Interpole les frames impaires sautées (stride) et lisse la largeur des ellipses
+        par track_id pour un rendu broadcast fluide à 30 FPS.
+        """
+        num_frames = len(entity_tracks)
+        if num_frames == 0:
+            return entity_tracks
+
+        # 1. Interpolation linéaire des frames sautées entre frame - 1 et frame + 1
+        interpolated = [dict(frame_dict) for frame_dict in entity_tracks]
+        for f in range(1, num_frames - 1):
+            prev_f = entity_tracks[f - 1]
+            next_f = entity_tracks[f + 1]
+            # Si la frame a été recopiée à l'identique (stride=2), on calcule la moyenne exacte
+            if entity_tracks[f] is prev_f:
+                new_frame = {}
+                for tid, info in prev_f.items():
+                    if tid in next_f:
+                        b1 = info["bbox"]
+                        b2 = next_f[tid]["bbox"]
+                        avg_bbox = [(b1[i] + b2[i]) / 2.0 for i in range(4)]
+                        new_frame[tid] = {**info, "bbox": avg_bbox}
+                    else:
+                        new_frame[tid] = dict(info)
+                interpolated[f] = new_frame
+
+        # 2. Lissage de la largeur de chaque track_id (fenêtre glissante) pour stabiliser l'ellipse
+        widths_by_id: dict[int, list[tuple[int, float]]] = {}
+        for f_idx, frame_dict in enumerate(interpolated):
+            for tid, info in frame_dict.items():
+                w = info["bbox"][2] - info["bbox"][0]
+                widths_by_id.setdefault(tid, []).append((f_idx, w))
+
+        half_w = window // 2
+        for tid, entries in widths_by_id.items():
+            ws = [w for _, w in entries]
+            for idx, (f_idx, _) in enumerate(entries):
+                start = max(0, idx - half_w)
+                end = min(len(ws), idx + half_w + 1)
+                smooth_w = float(np.clip(np.median(ws[start:end]), 20.0, 34.0))
+                interpolated[f_idx][tid]["smooth_width"] = smooth_w
+
+        return interpolated
 
     def draw_ellipse(
         self,
@@ -134,10 +186,12 @@ class BroadcastTracker:
         bbox: list[float],
         color: tuple[int, int, int],
         track_id: int | None = None,
+        smooth_width: float | None = None,
     ) -> np.ndarray:
         y2 = int(bbox[3])
         x_center, _ = self._get_center_of_bbox(bbox)
-        width = max(self._get_bbox_width(bbox), 18)
+        raw_w = smooth_width if smooth_width is not None else self._get_bbox_width(bbox)
+        width = int(np.clip(raw_w, 20, 34))
 
         cv2.ellipse(
             frame,
@@ -187,7 +241,7 @@ class BroadcastTracker:
         cv2.drawContours(frame, [triangle_points], 0, (0, 0, 0), 2)
         return frame
 
-    def process_video(self, video_path: Path, output_path: Path) -> None:
+    def process_video(self, video_path: Path, output_path: Path, frame_stride: int = 2) -> None:
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise RuntimeError(f"Impossible d'ouvrir : {video_path}")
@@ -200,6 +254,7 @@ class BroadcastTracker:
         tracks = {"players": [], "referees": [], "ball": []}
         teams_calibrated = False
         ball_detected_frames = 0
+        inferred_frames = 0
         max_play_y = height * 0.78  # Exclut les abris/bancs de touche tout en bas
 
         print(f"Classes modèle : {self.model.names}")
@@ -213,60 +268,67 @@ class BroadcastTracker:
             if not ret:
                 break
 
-            results = self.model.track(
-                frame,
-                imgsz=1280,
-                conf=0.05,
-                iou=0.5,
-                max_det=80,
-                tracker=str(self.tracker_cfg),
-                persist=True,
-                device=0,
-                quantize="fp16",
-                verbose=False,
-            )[0]
 
             tracks["players"].append({})
             tracks["referees"].append({})
             tracks["ball"].append({})
 
-            best_ball_bbox = None
-            best_ball_conf = -1.0
+            if frame_num % frame_stride == 0:
+                inferred_frames += 1
+                results = self.model.track(
+                    frame,
+                    imgsz=1280,
+                    conf=0.05,
+                    iou=0.5,
+                    max_det=80,
+                    tracker=str(self.tracker_cfg),
+                    persist=True,
+                    device=0,
+                    quantize="fp16",
+                    verbose=False,
+                )[0]
 
-            if results.boxes is not None:
-                for box in results.boxes:
-                    cls_name = self.model.names[int(box.cls[0])]
-                    conf = float(box.conf[0])
-                    bbox = box.xyxy[0].tolist()
-                    track_id = int(box.id[0]) if box.id is not None else -1
+                best_ball_bbox = None
+                best_ball_conf = -1.0
 
-                    if cls_name == "ball":
-                        if (
-                            conf >= 0.05
-                            and bbox[1] < max_play_y
-                            and (bbox[2] - bbox[0]) <= 45
-                            and (bbox[3] - bbox[1]) <= 45
-                        ):
-                            if conf > best_ball_conf:
-                                best_ball_conf = conf
-                                best_ball_bbox = bbox
-                    elif cls_name == "referee" and conf >= 0.35 and track_id != -1:
-                        tracks["referees"][frame_num][track_id] = {"bbox": bbox}
-                    elif cls_name in ("player", "goalkeeper") and conf >= 0.40 and track_id != -1:
-                        tracks["players"][frame_num][track_id] = {"bbox": bbox}
+                if results.boxes is not None:
+                    for box in results.boxes:
+                        cls_name = self.model.names[int(box.cls[0])]
+                        conf = float(box.conf[0])
+                        bbox = box.xyxy[0].tolist()
+                        track_id = int(box.id[0]) if box.id is not None else -1
 
-            if best_ball_bbox is not None:
-                tracks["ball"][frame_num][1] = {"bbox": best_ball_bbox}
-                ball_detected_frames += 1
+                        if cls_name == "ball":
+                            if (
+                                conf >= 0.05
+                                and bbox[1] < max_play_y
+                                and (bbox[2] - bbox[0]) <= 45
+                                and (bbox[3] - bbox[1]) <= 45
+                            ):
+                                if conf > best_ball_conf:
+                                    best_ball_conf = conf
+                                    best_ball_bbox = bbox
+                        elif cls_name == "referee" and conf >= 0.35 and track_id != -1:
+                            tracks["referees"][frame_num][track_id] = {"bbox": bbox}
+                        elif cls_name in ("player", "goalkeeper") and conf >= 0.40 and track_id != -1:
+                            tracks["players"][frame_num][track_id] = {"bbox": bbox}
 
-            if not teams_calibrated and len(tracks["players"][frame_num]) >= 8:
-                teams_calibrated = self.team_assigner.assign_team_colors(frame, tracks["players"][frame_num])
+                if best_ball_bbox is not None:
+                    tracks["ball"][frame_num][1] = {"bbox": best_ball_bbox}
+                    ball_detected_frames += 1
 
-            if teams_calibrated:
-                for player_id, p_info in tracks["players"][frame_num].items():
-                    team_id = self.team_assigner.get_player_team(frame, p_info["bbox"], player_id)
-                    p_info["team"] = team_id
-                    p_info["team_color"] = self.team_assigner.display_colors[team_id]
+                if not teams_calibrated and len(tracks["players"][frame_num]) >= 8:
+                    teams_calibrated = self.team_assigner.assign_team_colors(frame, tracks["players"][frame_num])
+
+                if teams_calibrated:
+                    for player_id, p_info in tracks["players"][frame_num].items():
+                        team_id = self.team_assigner.get_player_team(frame, p_info["bbox"], player_id)
+                        p_info["team"] = team_id
+                        p_info["team_color"] = self.team_assigner.display_colors[team_id]
+
+            elif frame_num > 0:
+                tracks["players"][frame_num] = tracks["players"][frame_num - 1]
+                tracks["referees"][frame_num] = tracks["referees"][frame_num - 1]
 
             frame_num += 1
             if frame_num % 100 == 0 or frame_num == total_frames:
@@ -274,11 +336,13 @@ class BroadcastTracker:
 
         cap.release()
         pass1_duration = time.perf_counter() - t_start_pass1
-        print(f"-> Ballon détecté directement (conf >= 0.05) sur {ball_detected_frames}/{total_frames} frames.")
+        print(f"-> Ballon détecté directement (conf >= 0.05) sur {ball_detected_frames}/{inferred_frames} frames inférées.")
 
         print("Passe 2/2 : Interpolation continue du ballon & rendu broadcast...")
         t_start_pass2 = time.perf_counter()
         tracks["ball"] = self.interpolate_ball_positions(tracks["ball"])
+        tracks["players"] = self.smooth_entity_tracks(tracks["players"], window=15)
+        tracks["referees"] = self.smooth_entity_tracks(tracks["referees"], window=15)
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         writer = cv2.VideoWriter(
@@ -296,10 +360,10 @@ class BroadcastTracker:
 
             for track_id, player in tracks["players"][f_idx].items():
                 color = player.get("team_color", (245, 245, 245))
-                frame = self.draw_ellipse(frame, player["bbox"], color, track_id)
+                frame = self.draw_ellipse(frame, player["bbox"], color, track_id, player.get("smooth_width"))
 
             for _, referee in tracks["referees"][f_idx].items():
-                frame = self.draw_ellipse(frame, referee["bbox"], (0, 255, 255))
+                frame = self.draw_ellipse(frame, referee["bbox"], (0, 255, 255), None, referee.get("Smooth_width"))
 
             for _, ball in tracks["ball"][f_idx].items():
                 frame = self.draw_triangle(frame, ball["bbox"], (0, 255, 0))
