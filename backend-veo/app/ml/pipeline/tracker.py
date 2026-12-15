@@ -130,8 +130,8 @@ class BroadcastTracker:
         except ValueError:
             pass
 
-        # Complète les trous restants en linéaire puis bfill/ffill aux extrémités
-        df = df.interpolate(method="linear").bfill().ffill()
+        # Complète les trous courts sans traverser tout le terrain sur les longues absences
+        df = df.interpolate(method="linear", limit=18, limit_area="inside")
 
         return [{1: {"bbox": x}} for x in df.to_numpy().tolist()]
 
@@ -259,15 +259,16 @@ class BroadcastTracker:
 
         print(f"Classes modèle : {self.model.names}")
         print(f"Tracker config : {self.tracker_cfg.name}")
-        print("Passe 1/2 : Détection & Tracking ByteTrack (1 passe unique)...")
+        print("Passe 1/2 : Détection & Tracking ByteTrack...")
         t_start_pass1 = time.perf_counter()
 
         frame_num = 0
+        last_ball_center = None
+        frames_since_ball = 0
         while True:
             ret, frame = cap.read()
             if not ret:
                 break
-
 
             tracks["players"].append({})
             tracks["referees"].append({})
@@ -275,21 +276,20 @@ class BroadcastTracker:
 
             if frame_num % frame_stride == 0:
                 inferred_frames += 1
+
+                # 1. Tracking ByteTrack uniquement pour joueurs (1) et arbitres (2)
                 results = self.model.track(
                     frame,
                     imgsz=1280,
-                    conf=0.05,
+                    conf=0.35,
                     iou=0.5,
+                    classes=[1, 2],
                     max_det=80,
                     tracker=str(self.tracker_cfg),
                     persist=True,
                     device=0,
-                    quantize="fp16",
                     verbose=False,
                 )[0]
-
-                best_ball_bbox = None
-                best_ball_conf = -1.0
 
                 if results.boxes is not None:
                     for box in results.boxes:
@@ -298,24 +298,51 @@ class BroadcastTracker:
                         bbox = box.xyxy[0].tolist()
                         track_id = int(box.id[0]) if box.id is not None else -1
 
-                        if cls_name == "ball":
-                            if (
-                                conf >= 0.05
-                                and bbox[1] < max_play_y
-                                and (bbox[2] - bbox[0]) <= 45
-                                and (bbox[3] - bbox[1]) <= 45
-                            ):
-                                if conf > best_ball_conf:
-                                    best_ball_conf = conf
-                                    best_ball_bbox = bbox
-                        elif cls_name == "referee" and conf >= 0.35 and track_id != -1:
+                        if cls_name == "referee" and conf >= 0.35 and track_id != -1:
                             tracks["referees"][frame_num][track_id] = {"bbox": bbox}
                         elif cls_name in ("player", "goalkeeper") and conf >= 0.40 and track_id != -1:
                             tracks["players"][frame_num][track_id] = {"bbox": bbox}
 
+                # 2. Détection brute directe pour le ballon (0) avec garde-fou spatial
+                ball_res = self.model.predict(
+                    frame,
+                    imgsz=1280,
+                    conf=0.22,
+                    classes=[0],
+                    max_det=5,
+                    device=0,
+                    verbose=False,
+                )[0]
+
+                best_ball_bbox = None
+                best_ball_conf = -1.0
+                max_jump_dist = 150 + (frames_since_ball * 45)
+
+                if ball_res.boxes is not None:
+                    for box in ball_res.boxes:
+                        conf = float(box.conf[0])
+                        bbox = box.xyxy[0].tolist()
+                        if (
+                            bbox[1] < max_play_y
+                            and (bbox[2] - bbox[0]) <= 55
+                            and (bbox[3] - bbox[1]) <= 55
+                        ):
+                            cx, cy = self._get_center_of_bbox(bbox)
+                            if last_ball_center is not None and frames_since_ball < 20:
+                                dist = np.hypot(cx - last_ball_center[0], cy - last_ball_center[1])
+                                if dist > max_jump_dist:
+                                    continue
+                            if conf > best_ball_conf:
+                                best_ball_conf = conf
+                                best_ball_bbox = bbox
+
                 if best_ball_bbox is not None:
                     tracks["ball"][frame_num][1] = {"bbox": best_ball_bbox}
+                    last_ball_center = self._get_center_of_bbox(best_ball_bbox)
+                    frames_since_ball = 0
                     ball_detected_frames += 1
+                else:
+                    frames_since_ball += frame_stride
 
                 if not teams_calibrated and len(tracks["players"][frame_num]) >= 8:
                     teams_calibrated = self.team_assigner.assign_team_colors(frame, tracks["players"][frame_num])
@@ -336,7 +363,7 @@ class BroadcastTracker:
 
         cap.release()
         pass1_duration = time.perf_counter() - t_start_pass1
-        print(f"-> Ballon détecté directement (conf >= 0.05) sur {ball_detected_frames}/{inferred_frames} frames inférées.")
+        print(f"-> Ballon détecté directement (conf >= 0.22) sur {ball_detected_frames}/{inferred_frames} frames inférées.")
 
         print("Passe 2/2 : Interpolation continue du ballon & rendu broadcast...")
         t_start_pass2 = time.perf_counter()
@@ -363,10 +390,11 @@ class BroadcastTracker:
                 frame = self.draw_ellipse(frame, player["bbox"], color, track_id, player.get("smooth_width"))
 
             for _, referee in tracks["referees"][f_idx].items():
-                frame = self.draw_ellipse(frame, referee["bbox"], (0, 255, 255), None, referee.get("Smooth_width"))
+                frame = self.draw_ellipse(frame, referee["bbox"], (0, 255, 255), None, referee.get("smooth_width"))
 
             for _, ball in tracks["ball"][f_idx].items():
-                frame = self.draw_triangle(frame, ball["bbox"], (0, 255, 0))
+                if not np.isnan(ball["bbox"][0]):
+                    frame = self.draw_triangle(frame, ball["bbox"], (0, 255, 0))
 
             writer.write(frame)
             if (f_idx + 1) % 200 == 0 or (f_idx + 1) == len(tracks["players"]):

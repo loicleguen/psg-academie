@@ -3,3 +3,4 @@ app/ml/outputs/
 app/ml/weights/*.pt
 app/ml/weights/*.pth
 venv-ml/
+runs/
