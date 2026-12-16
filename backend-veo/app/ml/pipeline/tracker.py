@@ -132,6 +132,7 @@ class BroadcastTracker:
 
         # Complète les trous courts sans traverser tout le terrain sur les longues absences
         df = df.interpolate(method="linear", limit=18, limit_area="inside")
+        df = df.rolling(window=3, min_periods=1, center=True).median()
 
         return [{1: {"bbox": x}} for x in df.to_numpy().tolist()]
 
@@ -303,7 +304,7 @@ class BroadcastTracker:
                         elif cls_name in ("player", "goalkeeper") and conf >= 0.40 and track_id != -1:
                             tracks["players"][frame_num][track_id] = {"bbox": bbox}
 
-                # 2. Détection brute directe pour le ballon (0) avec garde-fou spatial
+                # 2. Détection brute directe pour le ballon (0) avec double seuil distance/confiance
                 ball_res = self.model.predict(
                     frame,
                     imgsz=1280,
@@ -316,7 +317,8 @@ class BroadcastTracker:
 
                 best_ball_bbox = None
                 best_ball_conf = -1.0
-                max_jump_dist = 150 + (frames_since_ball * 45)
+                max_jump_dist = 75 + (frames_since_ball * 30)
+                player_bboxes = [p["bbox"] for p in tracks["players"][frame_num].values()]
 
                 if ball_res.boxes is not None:
                     for box in ball_res.boxes:
@@ -328,10 +330,27 @@ class BroadcastTracker:
                             and (bbox[3] - bbox[1]) <= 55
                         ):
                             cx, cy = self._get_center_of_bbox(bbox)
-                            if last_ball_center is not None and frames_since_ball < 20:
+
+                            # Ignore les faux positifs à l'intérieur d'un joueur si confiance moyenne
+                            inside_player = any(
+                                pb[0] <= cx <= pb[2] and pb[1] <= cy <= pb[3]
+                                for pb in player_bboxes
+                            )
+                            if inside_player and conf < 0.45:
+                                continue
+
+                            # Double seuil distance / confiance
+                            if last_ball_center is not None:
                                 dist = np.hypot(cx - last_ball_center[0], cy - last_ball_center[1])
-                                if dist > max_jump_dist:
+
+                                # Saut > 45 px : interdit sans forte certitude (>= 0.42)
+                                if dist > 45 and conf < 0.42:
                                     continue
+
+                                # Plafond de vitesse tant que le ballon n'est pas perdu > 1s (30 frames)
+                                if frames_since_ball < 30 and dist > max_jump_dist:
+                                    continue
+
                             if conf > best_ball_conf:
                                 best_ball_conf = conf
                                 best_ball_bbox = bbox
@@ -360,6 +379,7 @@ class BroadcastTracker:
             frame_num += 1
             if frame_num % 100 == 0 or frame_num == total_frames:
                 print(f"-> Tracking : {frame_num}/{total_frames} frames")
+
 
         cap.release()
         pass1_duration = time.perf_counter() - t_start_pass1
