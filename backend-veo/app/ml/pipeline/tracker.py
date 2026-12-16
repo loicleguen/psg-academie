@@ -13,6 +13,8 @@ import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
 from ultralytics import YOLO
+from types import SimpleNamespace
+from ultralytics.trackers.byte_tracker import BYTETracker
 
 
 class TeamAssigner:
@@ -259,13 +261,23 @@ class BroadcastTracker:
         max_play_y = height * 0.78  # Exclut les abris/bancs de touche tout en bas
 
         print(f"Classes modèle : {self.model.names}")
-        print(f"Tracker config : {self.tracker_cfg.name}")
-        print("Passe 1/2 : Détection & Tracking ByteTrack...")
+        print("Passe 1/2 : Détection GPU unique & Tracking ByteTrack CPU...")
         t_start_pass1 = time.perf_counter()
 
         frame_num = 0
         last_ball_center = None
         frames_since_ball = 0
+        bt_args = SimpleNamespace(
+            track_high_thresh=0.45,
+            track_low_thresh=0.1,
+            new_track_thresh=0.45,
+            track_buffer=30,
+            match_thresh=0.8,
+            fuse_score=True,
+            frame_rate=int(fps / frame_stride),
+        )
+        byte_tracker = BYTETracker(bt_args)
+
         while True:
             ret, frame = cap.read()
             if not ret:
@@ -278,50 +290,47 @@ class BroadcastTracker:
             if frame_num % frame_stride == 0:
                 inferred_frames += 1
 
-                # 1. Tracking ByteTrack uniquement pour joueurs (1) et arbitres (2)
-                results = self.model.track(
-                    frame,
-                    imgsz=1280,
-                    conf=0.35,
-                    iou=0.5,
-                    classes=[1, 2],
-                    max_det=80,
-                    tracker=str(self.tracker_cfg),
-                    persist=True,
-                    device=0,
-                    verbose=False,
-                )[0]
-
-                if results.boxes is not None:
-                    for box in results.boxes:
-                        cls_name = self.model.names[int(box.cls[0])]
-                        conf = float(box.conf[0])
-                        bbox = box.xyxy[0].tolist()
-                        track_id = int(box.id[0]) if box.id is not None else -1
-
-                        if cls_name == "referee" and conf >= 0.35 and track_id != -1:
-                            tracks["referees"][frame_num][track_id] = {"bbox": bbox}
-                        elif cls_name in ("player", "goalkeeper") and conf >= 0.40 and track_id != -1:
-                            tracks["players"][frame_num][track_id] = {"bbox": bbox}
-
-                # 2. Détection brute directe pour le ballon (0) avec double seuil distance/confiance
-                ball_res = self.model.predict(
+                # 1. Un seul passage GPU pour toutes les classes (0=ball, 1=player/gk, 2=referee)
+                results = self.model.predict(
                     frame,
                     imgsz=1280,
                     conf=0.22,
-                    classes=[0],
-                    max_det=5,
+                    iou=0.5,
+                    max_det=85,
                     device=0,
                     verbose=False,
                 )[0]
 
+                # 2. Tracking ByteTrack natif Ultralytics (CPU) pour joueurs (1) et arbitres (2)
+                if results.boxes is not None and len(results.boxes) > 0:
+                    cls_cpu = results.boxes.cls.cpu()
+                    conf_cpu = results.boxes.conf.cpu()
+                    entity_mask = ((cls_cpu == 1) | (cls_cpu == 2)) & (conf_cpu >= 0.35)
+
+                    if entity_mask.any():
+                        tracked_entities = byte_tracker.update(results.boxes[entity_mask].cpu(), frame)
+                        # Format retourné : [x1, y1, x2, y2, track_id, conf, cls_id, idx]
+                        for row in tracked_entities:
+                            bbox = row[:4].tolist()
+                            tid = int(row[4])
+                            conf = float(row[5])
+                            cls_name = self.model.names[int(row[6])]
+
+                            if cls_name == "referee" and conf >= 0.35:
+                                tracks["referees"][frame_num][tid] = {"bbox": bbox}
+                            elif cls_name in ("player", "goalkeeper") and conf >= 0.40:
+                                tracks["players"][frame_num][tid] = {"bbox": bbox}
+
+                # 3. Détection directe du ballon (0) avec double seuil distance/confiance
                 best_ball_bbox = None
                 best_ball_conf = -1.0
                 max_jump_dist = 75 + (frames_since_ball * 30)
                 player_bboxes = [p["bbox"] for p in tracks["players"][frame_num].values()]
 
-                if ball_res.boxes is not None:
-                    for box in ball_res.boxes:
+                if results.boxes is not None:
+                    for box in results.boxes:
+                        if int(box.cls[0]) != 0:
+                            continue
                         conf = float(box.conf[0])
                         bbox = box.xyxy[0].tolist()
                         if (
@@ -331,7 +340,6 @@ class BroadcastTracker:
                         ):
                             cx, cy = self._get_center_of_bbox(bbox)
 
-                            # Ignore les faux positifs à l'intérieur d'un joueur si confiance moyenne
                             inside_player = any(
                                 pb[0] <= cx <= pb[2] and pb[1] <= cy <= pb[3]
                                 for pb in player_bboxes
@@ -339,15 +347,10 @@ class BroadcastTracker:
                             if inside_player and conf < 0.45:
                                 continue
 
-                            # Double seuil distance / confiance
                             if last_ball_center is not None:
                                 dist = np.hypot(cx - last_ball_center[0], cy - last_ball_center[1])
-
-                                # Saut > 45 px : interdit sans forte certitude (>= 0.42)
                                 if dist > 45 and conf < 0.42:
                                     continue
-
-                                # Plafond de vitesse tant que le ballon n'est pas perdu > 1s (30 frames)
                                 if frames_since_ball < 30 and dist > max_jump_dist:
                                     continue
 
@@ -379,7 +382,6 @@ class BroadcastTracker:
             frame_num += 1
             if frame_num % 100 == 0 or frame_num == total_frames:
                 print(f"-> Tracking : {frame_num}/{total_frames} frames")
-
 
         cap.release()
         pass1_duration = time.perf_counter() - t_start_pass1
@@ -436,8 +438,8 @@ class BroadcastTracker:
 if __name__ == "__main__":
     base_dir = Path(__file__).resolve().parents[1]
     weights = base_dir / "weights" / "football_detector_best.pt"
-    sample_video = base_dir / "datasets" / "sample_veo.mp4"
-    out_video = base_dir / "outputs" / "tracked_sample.mp4"
+    sample_video = base_dir / "datasets" / "tegg-fc-racing-besancon-2026-01-17_match_actif.mp4"
+    out_video = base_dir / "outputs" / "tracked_tegg-fc-racing-besancon-2026-01-17_match_actif.mp4"
 
     tracker = BroadcastTracker(weights_path=weights)
     tracker.process_video(video_path=sample_video, output_path=out_video)
